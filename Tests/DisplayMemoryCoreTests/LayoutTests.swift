@@ -154,31 +154,22 @@ final class LayoutTests: XCTestCase {
         XCTAssertNil(Layout.carriedTarget(windowID: 7, bundleID: "com.google.Chrome", from: nil, displays: [laptop]))
     }
 
-    func testStraddlingWindowIsPutOnOneDisplay() {
-        // 2360 wide, starting 1067 left of the laptop: more of it is on the laptop.
+    func testStraddlingWindowFillsTheDisplayHoldingMostOfItsWidth() {
+        let all = [laptop, dell]
+        // 2360 wide, starting 1067 left of the laptop: 1293 of it is on the laptop.
         let half = Rect(x: -1067, y: 78, w: 2360, h: 1012)
-        XCTAssertTrue(Layout.straddles(half, displays: [laptop, dell]))
-        let fixed = Layout.ontoOneDisplay(half, displays: [laptop, dell])
-        XCTAssertFalse(Layout.straddles(fixed, displays: [laptop, dell]))
-        XCTAssertEqual(fixed, Rect(x: 0, y: 78, w: 1710, h: 1012))
-        // Mostly on the Dell: goes to the Dell, size kept.
-        let mostlyDell = Rect(x: -900, y: 100, w: 1000, h: 600)
-        XCTAssertEqual(Layout.ontoOneDisplay(mostlyDell, displays: [laptop, dell]),
-                       Rect(x: -1000, y: 100, w: 1000, h: 600))
+        XCTAssertTrue(Layout.straddles(half, displays: all))
+        XCTAssertEqual(Layout.ontoOneDisplay(half, displays: all), laptop.frame)
+        // Small window, mostly on the Dell: fills the Dell.
+        XCTAssertEqual(Layout.ontoOneDisplay(Rect(x: -900, y: 100, w: 1000, h: 600), displays: all), dell.frame)
+        // Hangs below the laptop so the Dell shows more area, but width decides.
+        XCTAssertEqual(Layout.ontoOneDisplay(Rect(x: -500, y: 900, w: 1200, h: 500), displays: all), laptop.frame)
         // Already on one display: untouched.
         let fine = Rect(x: 100, y: 100, w: 800, h: 600)
-        XCTAssertEqual(Layout.ontoOneDisplay(fine, displays: [laptop, dell]), fine)
-    }
-
-    func testStraddlerGoesToDisplayHoldingMostOfItsWidth() {
-        // 1200 wide: 700 on the laptop, 500 on the Dell. Hanging below the
-        // laptop's bottom edge, so the Dell shows more area, but width decides.
-        let r = Rect(x: -500, y: 900, w: 1200, h: 500)
-        XCTAssertEqual(Layout.ontoOneDisplay(r, displays: [laptop, dell]),
-                       Rect(x: 0, y: 607, w: 1200, h: 500))
-        // Too big for the laptop: shrunk to fit it.
-        let big = Rect(x: -400, y: 0, w: 2400, h: 1400)
-        XCTAssertEqual(Layout.ontoOneDisplay(big, displays: [laptop, dell]),
-                       Rect(x: 0, y: 0, w: 1710, h: 1107))
+        XCTAssertEqual(Layout.ontoOneDisplay(fine, displays: all), fine)
+        // Fills the usable area (below the menu bar, clear of the Dock) when known.
+        let usable = Rect(x: 0, y: 34, w: 1710, h: 1000)
+        let withBars = DisplayFrame(uuid: "LAPTOP", frame: laptop.frame, usable: usable)
+        XCTAssertEqual(Layout.ontoOneDisplay(half, displays: [withBars, dell]), usable)
     }
 }

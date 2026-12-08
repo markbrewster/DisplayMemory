@@ -7,7 +7,18 @@ struct LiveDisplay {
     let info: DisplayInfo
     let bounds: CGRect
 
-    var frame: DisplayFrame { DisplayFrame(uuid: info.uuid, frame: Rect(bounds)) }
+    var frame: DisplayFrame { DisplayFrame(uuid: info.uuid, frame: Rect(bounds), usable: usable) }
+
+    /// The screen minus menu bar and Dock, in the same top-left coordinates as `bounds`.
+    private var usable: Rect? {
+        guard let primary = NSScreen.screens.first,
+              let screen = NSScreen.screens.first(where: {
+                  ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+              }) else { return nil }
+        let v = screen.visibleFrame
+        return Rect(x: Double(v.origin.x), y: Double(primary.frame.height - v.origin.y - v.height),
+                    w: Double(v.width), h: Double(v.height))
+    }
 }
 
 extension Rect {

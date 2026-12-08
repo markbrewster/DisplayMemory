@@ -98,24 +98,19 @@ public enum Layout {
         max(0, min(r.x + r.w, d.frame.x + d.frame.w) - max(r.x, d.frame.x))
     }
 
-    /// Moves (and if need be shrinks) a window so it sits wholly on one
-    /// display: the one already showing most of it. Windows that are on a
-    /// single display are returned unchanged.
+    /// A window across two displays is made to fill the display holding most
+    /// of its width (its usable area, below the menu bar and clear of the
+    /// Dock), like a maximised window. Windows on a single display are
+    /// returned unchanged.
     public static func ontoOneDisplay(_ r: Rect, displays: [DisplayFrame]) -> Rect {
         guard straddles(r, displays: displays),
               let d = displays.filter({ $0.frame.intersectionArea(r) > 0 }).max(by: {
-                  // The display holding most of the window's width wins;
-                  // area only settles a tie (e.g. displays stacked vertically).
+                  // Area only settles a tie (e.g. displays stacked vertically).
                   let (a, b) = (widthOn($0, r), widthOn($1, r))
                   return a != b ? a < b : $0.frame.intersectionArea(r) < $1.frame.intersectionArea(r)
               })
         else { return r }
-        var out = r
-        out.w = min(r.w, d.frame.w)
-        out.h = min(r.h, d.frame.h)
-        out.x = min(max(r.x, d.frame.x), d.frame.x + d.frame.w - out.w)
-        out.y = min(max(r.y, d.frame.y), d.frame.y + d.frame.h - out.h)
-        return out
+        return d.usable ?? d.frame
     }
 
     // MARK: App spots

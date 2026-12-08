@@ -138,9 +138,11 @@ public struct Setup: Codable, Equatable, Sendable {
 public struct DisplayFrame: Equatable, Sendable {
     public var uuid: String
     public var frame: Rect
+    /// The part of the display windows can use: without the menu bar and Dock.
+    public var usable: Rect?
 
-    public init(uuid: String, frame: Rect) {
-        self.uuid = uuid; self.frame = frame
+    public init(uuid: String, frame: Rect, usable: Rect? = nil) {
+        self.uuid = uuid; self.frame = frame; self.usable = usable
     }
 }
 
