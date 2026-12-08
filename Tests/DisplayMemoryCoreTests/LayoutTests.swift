@@ -153,4 +153,20 @@ final class LayoutTests: XCTestCase {
         XCTAssertNil(Layout.carriedTarget(windowID: 7, bundleID: "com.google.Chrome", from: origin, displays: [dell]))
         XCTAssertNil(Layout.carriedTarget(windowID: 7, bundleID: "com.google.Chrome", from: nil, displays: [laptop]))
     }
+
+    func testStraddlingWindowIsPutOnOneDisplay() {
+        // 2360 wide, starting 1067 left of the laptop: more of it is on the laptop.
+        let half = Rect(x: -1067, y: 78, w: 2360, h: 1012)
+        XCTAssertTrue(Layout.straddles(half, displays: [laptop, dell]))
+        let fixed = Layout.ontoOneDisplay(half, displays: [laptop, dell])
+        XCTAssertFalse(Layout.straddles(fixed, displays: [laptop, dell]))
+        XCTAssertEqual(fixed, Rect(x: 0, y: 78, w: 1710, h: 1012))
+        // Mostly on the Dell: goes to the Dell, size kept.
+        let mostlyDell = Rect(x: -900, y: 100, w: 1000, h: 600)
+        XCTAssertEqual(Layout.ontoOneDisplay(mostlyDell, displays: [laptop, dell]),
+                       Rect(x: -1000, y: 100, w: 1000, h: 600))
+        // Already on one display: untouched.
+        let fine = Rect(x: 100, y: 100, w: 800, h: 600)
+        XCTAssertEqual(Layout.ontoOneDisplay(fine, displays: [laptop, dell]), fine)
+    }
 }

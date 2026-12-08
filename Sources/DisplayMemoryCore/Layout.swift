@@ -89,6 +89,26 @@ public enum Layout {
         return r
     }
 
+    /// True when a window shows on more than one display at once.
+    public static func straddles(_ r: Rect, displays: [DisplayFrame]) -> Bool {
+        displays.filter { $0.frame.intersectionArea(r) > 0 }.count > 1
+    }
+
+    /// Moves (and if need be shrinks) a window so it sits wholly on one
+    /// display: the one already showing most of it. Windows that are on a
+    /// single display are returned unchanged.
+    public static func ontoOneDisplay(_ r: Rect, displays: [DisplayFrame]) -> Rect {
+        guard straddles(r, displays: displays),
+              let d = displays.max(by: { $0.frame.intersectionArea(r) < $1.frame.intersectionArea(r) })
+        else { return r }
+        var out = r
+        out.w = min(r.w, d.frame.w)
+        out.h = min(r.h, d.frame.h)
+        out.x = min(max(r.x, d.frame.x), d.frame.x + d.frame.w - out.w)
+        out.y = min(max(r.y, d.frame.y), d.frame.y + d.frame.h - out.h)
+        return out
+    }
+
     // MARK: App spots
 
     /// Remembers a closed window's place so a later window of the same app

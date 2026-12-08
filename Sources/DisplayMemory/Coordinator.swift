@@ -330,7 +330,12 @@ final class Coordinator {
                 target = spotTarget ?? Layout.carriedTarget(windowID: window.id, bundleID: window.bundleID,
                                                             from: originSetup, displays: frames)
             }
-            guard let target else { handled.insert(window.id); continue }
+            // Whatever was decided above, a window never ends up across two
+            // displays; one with no saved place is only moved if it straddles.
+            let wanted = target ?? (Layout.straddles(window.frame, displays: frames) ? window.frame : nil)
+            guard let target = wanted.map({ Layout.ontoOneDisplay($0, displays: frames) }) else {
+                handled.insert(window.id); continue
+            }
             if window.frame.isClose(to: target) { handled.insert(window.id); continue }
 
             let tries = attempts[window.id, default: 0]
