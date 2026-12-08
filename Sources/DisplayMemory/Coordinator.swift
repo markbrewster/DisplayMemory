@@ -35,6 +35,8 @@ final class Coordinator {
     private var lastChange = Date.distantPast
     /// Windows currently across two displays: the frame last seen, how many
     /// scans it has sat still, and how often it has been asked to move.
+    private var mouseMonitor: Any?
+    private var lastMouseCheck = Date.distantPast
     private var straddling: [UInt32: (frame: Rect, still: Int, tries: Int)] = [:]
 
     // Current restore
@@ -97,6 +99,12 @@ final class Coordinator {
         center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         center.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
 
+        // Letting go of a window is when it may have been left across two
+        // displays or off an edge, so check right then instead of on the next scan.
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] _ in
+            self?.mouseReleased()
+        }
+
         captureTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.captureTick()
         }
@@ -150,22 +158,55 @@ final class Coordinator {
         }
     }
 
-    /// Pulls a window that sits across two displays onto the one showing most
-    /// of it. Waits until the window has been still for two scans with no
-    /// mouse button down, so it never fights a drag in progress, and gives up
-    /// after two tries on a window that will not move.
-    private func tidyStraddlers(_ visible: [AXWindow], frames: [DisplayFrame]) {
+    /// Makes a window that sits across two displays, or hangs off the edge of
+    /// one, fully visible. Waits until the window has been still for two scans
+    /// with no mouse button down, so it never fights a drag in progress, and
+    /// gives up after two tries on a window that will not move.
+    /// Some apps (Chrome among them) apply only part of a move the first
+    /// time. Checks shortly afterwards and asks again if the window is not
+    /// where it was sent, unless you have picked it up again.
+    private func confirm(_ window: AXWindow, at target: Rect) {
+        for delay in [0.25, 0.7, 1.4] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.phase == .tracking, NSEvent.pressedMouseButtons == 0,
+                      let now = self.scanner.currentFrame(window.element), !now.isClose(to: target) else { return }
+                self.scanner.setFrame(window.element, to: target)
+                Log.write("  asked again: \(window.bundleID) #\(window.id) was \(self.describe(now))")
+            }
+        }
+    }
+
+    private func mouseReleased() {
+        guard phase == .tracking, !paused, Date().timeIntervalSince(lastMouseCheck) > 0.3 else { return }
+        lastMouseCheck = Date()
+        // Short wait so any snap animation has finished.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, self.phase == .tracking, !self.paused, WindowScanner.isTrusted,
+                  NSEvent.pressedMouseButtons == 0 else { return }
+            let frames = DisplayManager.displays().map(\.frame)
+            // Cheap check first: most clicks leave nothing out of place.
+            guard self.scanner.serverWindows().values.contains(where: {
+                Layout.onScreen($0.frame, displays: frames) != $0.frame
+            }) else { return }
+            self.tidyStraddlers(self.scanner.visibleWindows(excluding: Set(self.store.data.excludedApps)),
+                                frames: frames, immediate: true)
+        }
+    }
+
+    private func tidyStraddlers(_ visible: [AXWindow], frames: [DisplayFrame], immediate: Bool = false) {
         var next: [UInt32: (frame: Rect, still: Int, tries: Int)] = [:]
-        for window in visible where Layout.straddles(window.frame, displays: frames) {
+        for window in visible {
+            let target = Layout.onScreen(window.frame, displays: frames)
+            guard target != window.frame else { continue }
             var entry = straddling[window.id] ?? (frame: window.frame, still: 0, tries: 0)
             entry.still = entry.frame == window.frame ? entry.still + 1 : 1
             entry.frame = window.frame
-            if entry.still >= 2, entry.tries < 2, NSEvent.pressedMouseButtons == 0 {
-                let target = Layout.ontoOneDisplay(window.frame, displays: frames)
+            if immediate || entry.still >= 2, entry.tries < 2, NSEvent.pressedMouseButtons == 0 {
                 scanner.setFrame(window.element, to: target)
+                confirm(window, at: target)
                 entry.tries += 1
                 entry.still = 0
-                Log.write("moved \(window.bundleID) #\(window.id) onto one display: \(describe(window.frame)) -> \(describe(target))")
+                Log.write("made \(window.bundleID) #\(window.id) fully visible: \(describe(window.frame)) -> \(describe(target))")
             }
             next[window.id] = entry
         }
@@ -337,9 +378,9 @@ final class Coordinator {
         var moved = 0
 
         for window in visible where epochIDs.contains(window.id) && !handled.contains(window.id) {
-            let target: Rect?
+            let savedTarget: Rect?
             if let saved = savedByID[window.id], saved.bundleID == window.bundleID {
-                target = Layout.target(rel: saved.rel, displayUUID: saved.displayUUID,
+                savedTarget = Layout.target(rel: saved.rel, displayUUID: saved.displayUUID,
                                        displayW: saved.displayW, displayH: saved.displayH, displays: frames)
             } else {
                 // Not seen on this setup before: use the app's last spot here.
@@ -353,15 +394,13 @@ final class Coordinator {
                 }
                 // No spot either: keep it on the display it was on before the
                 // change, rather than wherever macOS dropped it.
-                target = spotTarget ?? Layout.carriedTarget(windowID: window.id, bundleID: window.bundleID,
+                savedTarget = spotTarget ?? Layout.carriedTarget(windowID: window.id, bundleID: window.bundleID,
                                                             from: originSetup, displays: frames)
             }
             // Whatever was decided above, a window never ends up across two
-            // displays; one with no saved place is only moved if it straddles.
-            let wanted = target ?? (Layout.straddles(window.frame, displays: frames) ? window.frame : nil)
-            guard let target = wanted.map({ Layout.ontoOneDisplay($0, displays: frames) }) else {
-                handled.insert(window.id); continue
-            }
+            // displays or hanging off the edge of one. A window with no saved
+            // place is only moved if it is in one of those states.
+            let target = Layout.onScreen(savedTarget ?? window.frame, displays: frames)
             if window.frame.isClose(to: target) { handled.insert(window.id); continue }
 
             let tries = attempts[window.id, default: 0]

@@ -89,13 +89,47 @@ public enum Layout {
         return r
     }
 
-    /// True when a window shows on more than one display at once.
-    public static func straddles(_ r: Rect, displays: [DisplayFrame]) -> Bool {
-        displays.filter { $0.frame.intersectionArea(r) > 0 }.count > 1
-    }
+    /// Slivers this thin (points) are ignored, so a window a hair over an
+    /// edge is not treated as misplaced.
+    static let slack = 4.0
 
     private static func widthOn(_ d: DisplayFrame, _ r: Rect) -> Double {
         max(0, min(r.x + r.w, d.frame.x + d.frame.w) - max(r.x, d.frame.x))
+    }
+
+    private static func heightOn(_ d: DisplayFrame, _ r: Rect) -> Double {
+        max(0, min(r.y + r.h, d.frame.y + d.frame.h) - max(r.y, d.frame.y))
+    }
+
+    /// True when a window shows on more than one display at once.
+    public static func straddles(_ r: Rect, displays: [DisplayFrame]) -> Bool {
+        displays.filter { widthOn($0, r) > slack && heightOn($0, r) > slack }.count > 1
+    }
+
+    /// Where a window should be so that all of it can be seen. One across two
+    /// displays fills the display holding most of its width; one hanging off
+    /// the outer edge of a display is slid back on, and shrunk only if it is
+    /// bigger than the display. A window already fully visible is unchanged.
+    public static func onScreen(_ r: Rect, displays: [DisplayFrame]) -> Rect {
+        if straddles(r, displays: displays) { return ontoOneDisplay(r, displays: displays) }
+        func distance(_ d: DisplayFrame) -> Double {
+            let dx = (r.x + r.w / 2) - (d.frame.x + d.frame.w / 2)
+            let dy = (r.y + r.h / 2) - (d.frame.y + d.frame.h / 2)
+            return dx * dx + dy * dy
+        }
+        let showing = displays.filter { $0.frame.intersectionArea(r) > 0 }
+        guard let d = showing.max(by: { $0.frame.intersectionArea(r) < $1.frame.intersectionArea(r) })
+                ?? displays.min(by: { distance($0) < distance($1) }) else { return r }
+        let f = d.frame
+        let inside = r.x >= f.x - slack && r.y >= f.y - slack
+            && r.x + r.w <= f.x + f.w + slack && r.y + r.h <= f.y + f.h + slack
+        if inside { return r }
+        var out = r
+        out.w = min(r.w, f.w)
+        out.h = min(r.h, f.h)
+        out.x = min(max(r.x, f.x), f.x + f.w - out.w)
+        out.y = min(max(r.y, f.y), f.y + f.h - out.h)
+        return out
     }
 
     /// A window across two displays is made to fill the display holding most

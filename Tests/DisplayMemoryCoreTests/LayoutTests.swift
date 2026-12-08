@@ -172,4 +172,27 @@ final class LayoutTests: XCTestCase {
         let withBars = DisplayFrame(uuid: "LAPTOP", frame: laptop.frame, usable: usable)
         XCTAssertEqual(Layout.ontoOneDisplay(half, displays: [withBars, dell]), usable)
     }
+
+    func testWindowHangingOffAnEdgeIsPulledOnScreen() {
+        let all = [laptop, dell]
+        // 1920 wide on the 1710-wide laptop, nothing to its right: shrunk to fit.
+        XCTAssertEqual(Layout.onScreen(Rect(x: 0, y: 34, w: 1920, h: 1012), displays: all),
+                       Rect(x: 0, y: 34, w: 1710, h: 1012))
+        // Fits, but hangs off the right and bottom: slid back, size kept.
+        XCTAssertEqual(Layout.onScreen(Rect(x: 1200, y: 800, w: 800, h: 600), displays: all),
+                       Rect(x: 910, y: 507, w: 800, h: 600))
+        // Off the far left of the Dell.
+        XCTAssertEqual(Layout.onScreen(Rect(x: -2800, y: 100, w: 800, h: 600), displays: all),
+                       Rect(x: -2560, y: 100, w: 800, h: 600))
+        // Wholly off every display: brought onto the nearest one.
+        XCTAssertEqual(Layout.onScreen(Rect(x: 5000, y: 100, w: 800, h: 600), displays: all),
+                       Rect(x: 910, y: 100, w: 800, h: 600))
+        // A hair over an edge, or a sliver on the next display, is left alone.
+        let hair = Rect(x: 20, y: 34, w: 1693, h: 962)
+        XCTAssertEqual(Layout.onScreen(hair, displays: all), hair)
+        let sliver = Rect(x: -3, y: 34, w: 1000, h: 600)
+        XCTAssertEqual(Layout.onScreen(sliver, displays: all), sliver)
+        // Across two displays still fills one.
+        XCTAssertEqual(Layout.onScreen(Rect(x: -900, y: 100, w: 1000, h: 600), displays: all), dell.frame)
+    }
 }

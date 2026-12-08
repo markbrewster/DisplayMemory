@@ -91,6 +91,9 @@ final class WindowScanner {
         AXUIElementSetAttributeValue(element, kAXSizeAttribute as CFString, sizeValue)
     }
 
+    /// Where a window is right now, or nil if it has gone.
+    func currentFrame(_ element: AXUIElement) -> Rect? { frame(of: element) }
+
     // MARK: Accessibility helpers
 
     private func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
