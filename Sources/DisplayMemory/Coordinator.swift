@@ -1,0 +1,429 @@
+import AppKit
+import DisplayMemoryCore
+
+/// The state machine that decides when to record window positions and when to
+/// put them back.
+///
+/// - tracking:  the setup is stable; positions are recorded every few seconds.
+/// - frozen:    displays are changing (or the Mac is asleep). Nothing is
+///              recorded, so the scramble macOS causes can never be saved.
+/// - restoring: resolution, arrangement and windows are being put back.
+///
+/// Windows on another desktop cannot be moved until that desktop is showing,
+/// so they stay "pending" (and are not recorded) until you switch to it.
+final class Coordinator {
+    enum Phase: String { case tracking, frozen, restoring }
+
+    private let store: Store
+    private let scanner = WindowScanner()
+
+    private(set) var phase: Phase = .tracking
+    private(set) var currentKey = ""
+    private(set) var lastEvent = "Started"
+    var onChange: (() -> Void)?
+
+    // Transition
+    private var keyBeforeChange = ""
+    private var displaySetChanged = false
+    private var wakePending = false
+    private var settleTimer: Timer?
+    private var ignoreDisplayEventsUntil = Date.distantPast
+
+    // Tracking
+    private var captureTimer: Timer?
+    private var previousSetup: Setup?
+    private var lastCapture = Date.distantPast
+
+    // Current restore
+    private var restoreSource: Setup?
+    private var epochIDs = Set<UInt32>()
+    private var handled = Set<UInt32>()
+    private var attempts: [UInt32: Int] = [:]
+    private var assignedSpots: [UInt32: AppSpot] = [:]
+    private var usedSpots = Set<Int>()
+    private var undoFrames: [UInt32: Rect] = [:]
+    private var scheduled: [DispatchWorkItem] = []
+
+    private static let settleDelay: TimeInterval = 2.0
+    private static let passDelays: [TimeInterval] = [0, 1.0, 2.5, 5.0]
+    private static let maxAttempts = 4
+
+    init(store: Store) {
+        self.store = store
+    }
+
+    var paused: Bool { store.data.paused }
+    var pendingCount: Int { epochIDs.subtracting(handled).count }
+    var trackedCount: Int { store.data.setups[currentKey]?.windows.count ?? 0 }
+    var currentSetup: Setup? { store.data.setups[currentKey] }
+    var canUndo: Bool { !undoFrames.isEmpty }
+    var canReapply: Bool { restoreSource?.key == currentKey && phase == .tracking }
+
+    // MARK: Lifecycle
+
+    func start() {
+        let displays = DisplayManager.displays()
+        currentKey = DisplayManager.key(for: displays)
+        ensureSetup(displays)
+        Log.write("started on '\(currentSetup?.title ?? "?")', \(store.data.setups.count) setup(s) known")
+
+        CGDisplayRegisterReconfigurationCallback({ _, flags, userInfo in
+            guard let userInfo else { return }
+            Unmanaged<Coordinator>.fromOpaque(userInfo).takeUnretainedValue().displayReconfigured(flags)
+        }, Unmanaged.passUnretained(self).toOpaque())
+
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(didWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        center.addObserver(self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+
+        captureTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            self?.captureTick()
+        }
+    }
+
+    func shutdown() {
+        store.saveNow()
+    }
+
+    private func ensureSetup(_ displays: [LiveDisplay]) {
+        guard store.data.setups[currentKey] == nil, !displays.isEmpty else { return }
+        store.data.setups[currentKey] = Setup(key: currentKey, displays: displays.map(\.info),
+                                              configs: DisplayManager.currentConfigs(displays),
+                                              lastSeen: Date())
+        store.saveSoon()
+    }
+
+    private func event(_ text: String) {
+        lastEvent = text
+        Log.write(text)
+        onChange?()
+    }
+
+    // MARK: Tracking
+
+    private func captureTick() {
+        guard phase == .tracking, !paused, WindowScanner.isTrusted else { return }
+        let displays = DisplayManager.displays()
+        guard !displays.isEmpty else { return }
+        if DisplayManager.key(for: displays) != currentKey {
+            // A display change arrived without a callback; treat it as one.
+            beginTransition()
+            displaySetChanged = true
+            scheduleSettle()
+            return
+        }
+        guard var setup = store.data.setups[currentKey] else { ensureSetup(displays); return }
+        let before = setup
+        let visible = scanner.visibleWindows(excluding: Set(store.data.excludedApps))
+        Layout.merge(setup: &setup, visible: visible.map(\.live), server: scanner.serverWindows(),
+                     frozen: epochIDs.subtracting(handled), displays: displays.map(\.frame), now: Date())
+        setup.displays = displays.map(\.info)
+        setup.configs = DisplayManager.currentConfigs(displays)
+        if setup != before {
+            setup.lastSeen = Date()
+            previousSetup = before
+            store.data.setups[currentKey] = setup
+            store.saveSoon()
+        }
+        lastCapture = Date()
+    }
+
+    /// Stops recording. If the last recording was moments ago it may already
+    /// include windows macOS had started to move, so it is rolled back.
+    private func freeze() {
+        if Date().timeIntervalSince(lastCapture) < 1.0, let previous = previousSetup, previous.key == currentKey {
+            store.data.setups[currentKey] = previous
+            Log.write("rolled back a capture taken within 1s of the display change")
+        }
+        previousSetup = nil
+        store.saveNow()
+    }
+
+    // MARK: Display changes
+
+    private func displayReconfigured(_ flags: CGDisplayChangeSummaryFlags) {
+        guard Date() >= ignoreDisplayEventsUntil else { return }
+        beginTransition()
+        if !flags.contains(.beginConfigurationFlag),
+           !flags.isDisjoint(with: [.addFlag, .removeFlag, .enabledFlag, .disabledFlag, .mirrorFlag, .unMirrorFlag]) {
+            displaySetChanged = true
+        }
+        scheduleSettle()
+    }
+
+    private func beginTransition() {
+        switch phase {
+        case .tracking:
+            freeze()
+            keyBeforeChange = currentKey
+            displaySetChanged = false
+            phase = .frozen
+            event("Displays changing - layout frozen")
+        case .restoring:
+            // Displays changed again mid-restore: stop and start over once settled.
+            cancelScheduled()
+            displaySetChanged = true
+            phase = .frozen
+        case .frozen:
+            break
+        }
+    }
+
+    private func scheduleSettle(after delay: TimeInterval = Coordinator.settleDelay) {
+        settleTimer?.invalidate()
+        settleTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.settle()
+        }
+    }
+
+    /// Runs once display events have gone quiet.
+    private func settle() {
+        guard phase == .frozen else { return }
+        let displays = DisplayManager.displays()
+        guard !displays.isEmpty else { scheduleSettle(); return }
+        let newKey = DisplayManager.key(for: displays)
+        let needsRestore = newKey != keyBeforeChange || displaySetChanged || wakePending
+        wakePending = false
+        displaySetChanged = false
+
+        if paused {
+            currentKey = newKey
+            ensureSetup(displays)
+            resetEpoch()
+            phase = .tracking
+            event("Paused - nothing restored")
+        } else if needsRestore {
+            beginRestore(key: newKey, displays: displays, applyDisplayConfig: true)
+        } else {
+            // Same displays, only a setting changed (e.g. you picked a new
+            // resolution). That was your choice, so adopt it.
+            phase = .tracking
+            event("Display settings changed - keeping your change")
+        }
+    }
+
+    @objc private func willSleep() {
+        if phase == .tracking {
+            freeze()
+            keyBeforeChange = currentKey
+            displaySetChanged = false
+            phase = .frozen
+            Log.write("sleeping - layout frozen")
+        }
+        wakePending = true
+        settleTimer?.invalidate()
+    }
+
+    @objc private func didWake() {
+        guard phase == .frozen else { return }
+        scheduleSettle(after: 3.0)
+    }
+
+    // MARK: Restore
+
+    private func beginRestore(key: String, displays: [LiveDisplay], applyDisplayConfig: Bool) {
+        phase = .restoring
+        currentKey = key
+        cancelScheduled()
+        guard let setup = store.data.setups[key] else {
+            ensureSetup(displays)
+            resetEpoch()
+            phase = .tracking
+            event("New setup '\(currentSetup?.title ?? "?")' - learning it")
+            return
+        }
+        restoreSource = setup
+        var delay: TimeInterval = 0
+        if applyDisplayConfig {
+            // Our own change produces display events; ignore them while it lands.
+            ignoreDisplayEventsUntil = Date().addingTimeInterval(4)
+            if DisplayManager.apply(setup.configs, to: displays) {
+                delay = 2.0
+            } else {
+                ignoreDisplayEventsUntil = .distantPast
+            }
+        }
+        schedule(after: delay) { [weak self] in self?.startEpoch() }
+        event("Restoring '\(setup.title)'")
+    }
+
+    private func resetEpoch() {
+        epochIDs = []
+        handled = []
+        attempts = [:]
+        assignedSpots = [:]
+        usedSpots = []
+        undoFrames = [:]
+    }
+
+    private func startEpoch() {
+        guard phase == .restoring, var setup = store.data.setups[currentKey] else { return }
+        let server = scanner.serverWindows()
+        resetEpoch()
+        epochIDs = Set(server.keys)
+        let before = setup.windows.count
+        Layout.retireDead(setup: &setup, server: server, now: Date())
+        store.data.setups[currentKey] = setup
+        Log.write("restore: \(before) saved, \(setup.windows.count) still open, \(setup.spots.count) app spot(s)")
+
+        for (index, delay) in Coordinator.passDelays.enumerated() {
+            let isLast = index == Coordinator.passDelays.count - 1
+            schedule(after: delay) { [weak self] in
+                guard let self, self.phase == .restoring else { return }
+                self.runPass()
+                if isLast { self.finishRestore() }
+            }
+        }
+    }
+
+    /// Moves every window that is visible, known to this restore and not yet
+    /// in place. Safe to call repeatedly; each call also verifies the last one.
+    private func runPass() {
+        guard WindowScanner.isTrusted, let setup = store.data.setups[currentKey] else { return }
+        let frames = DisplayManager.displays().map(\.frame)
+        let savedByID = Dictionary(setup.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { a, _ in a })
+        let visible = scanner.visibleWindows(excluding: Set(store.data.excludedApps))
+            .sorted { $0.id < $1.id }
+        var moved = 0
+
+        for window in visible where epochIDs.contains(window.id) && !handled.contains(window.id) {
+            let target: Rect?
+            if let saved = savedByID[window.id], saved.bundleID == window.bundleID {
+                target = Layout.target(rel: saved.rel, displayUUID: saved.displayUUID,
+                                       displayW: saved.displayW, displayH: saved.displayH, displays: frames)
+            } else {
+                // Not seen on this setup before: use the app's last spot here.
+                if assignedSpots[window.id] == nil {
+                    assignedSpots[window.id] = Layout.takeSpot(bundleID: window.bundleID, profile: window.profile,
+                                                               spots: setup.spots, used: &usedSpots)
+                }
+                target = assignedSpots[window.id].flatMap {
+                    Layout.target(rel: $0.rel, displayUUID: $0.displayUUID,
+                                  displayW: $0.displayW, displayH: $0.displayH, displays: frames)
+                }
+            }
+            guard let target else { handled.insert(window.id); continue }
+            if window.frame.isClose(to: target) { handled.insert(window.id); continue }
+
+            let tries = attempts[window.id, default: 0]
+            if tries >= Coordinator.maxAttempts {
+                handled.insert(window.id)
+                Log.write("  gave up: \(window.bundleID) #\(window.id) wanted \(describe(target)) has \(describe(window.frame))")
+                continue
+            }
+            if undoFrames[window.id] == nil { undoFrames[window.id] = window.frame }
+            scanner.setFrame(window.element, to: target)
+            attempts[window.id] = tries + 1
+            moved += 1
+        }
+        if moved > 0 { Log.write("  pass moved \(moved) window(s), \(pendingCount) not yet in place or on another desktop") }
+    }
+
+    private func finishRestore() {
+        // Whatever is visible has had its chances; only other desktops stay pending.
+        let visibleIDs = Set(scanner.visibleWindows(excluding: Set(store.data.excludedApps)).map(\.id))
+        handled.formUnion(visibleIDs)
+        phase = .tracking
+        lastCapture = .distantPast
+        let pending = pendingCount
+        event("Restored '\(currentSetup?.title ?? "?")': \(undoFrames.count) moved"
+              + (pending > 0 ? ", \(pending) waiting on another desktop" : ""))
+    }
+
+    @objc private func spaceChanged() {
+        guard phase == .tracking, !paused, pendingCount > 0 else { return }
+        // Let the desktop switch animation finish, then place what just appeared.
+        for delay in [0.4, 1.2] {
+            schedule(after: delay) { [weak self] in
+                guard let self, self.phase == .tracking else { return }
+                self.runPass()
+            }
+        }
+        schedule(after: 2.4) { [weak self] in
+            guard let self, self.phase == .tracking else { return }
+            self.runPass()
+            let visibleIDs = Set(self.scanner.visibleWindows(excluding: Set(self.store.data.excludedApps)).map(\.id))
+            self.handled.formUnion(visibleIDs)
+            self.event("Restored windows on this desktop"
+                       + (self.pendingCount > 0 ? ", \(self.pendingCount) still waiting elsewhere" : ""))
+        }
+    }
+
+    private func schedule(after delay: TimeInterval, _ block: @escaping () -> Void) {
+        let item = DispatchWorkItem(block: block)
+        scheduled.append(item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func cancelScheduled() {
+        scheduled.forEach { $0.cancel() }
+        scheduled = []
+    }
+
+    private func describe(_ r: Rect) -> String {
+        "(\(Int(r.x)),\(Int(r.y)) \(Int(r.w))x\(Int(r.h)))"
+    }
+
+    // MARK: Menu actions
+
+    func setPaused(_ value: Bool) {
+        store.data.paused = value
+        store.saveNow()
+        if !value { lastCapture = .distantPast }
+        event(value ? "Paused" : "Resumed")
+    }
+
+    /// Puts windows back where they were before the last restore moved them.
+    func undoLastRestore() {
+        guard phase == .tracking, !undoFrames.isEmpty else { return }
+        let visible = scanner.visibleWindows(excluding: [])
+        var count = 0
+        for window in visible {
+            if let frame = undoFrames[window.id] {
+                scanner.setFrame(window.element, to: frame)
+                count += 1
+            }
+        }
+        undoFrames = [:]
+        epochIDs = []
+        handled = []
+        event("Undid last restore (\(count) window(s))")
+    }
+
+    /// Runs the last restore again from the same saved layout.
+    func reapplyLastRestore() {
+        guard canReapply, let source = restoreSource else { return }
+        store.data.setups[currentKey] = source
+        beginRestore(key: currentKey, displays: DisplayManager.displays(), applyDisplayConfig: false)
+    }
+
+    func forget(setupKey: String) {
+        store.data.setups[setupKey] = nil
+        if setupKey == currentKey {
+            resetEpoch()
+            restoreSource = nil
+            ensureSetup(DisplayManager.displays())
+        }
+        store.saveNow()
+        event("Forgot a setup")
+    }
+
+    func setExcluded(_ bundleID: String, _ excluded: Bool) {
+        var set = Set(store.data.excludedApps)
+        if excluded { set.insert(bundleID) } else { set.remove(bundleID) }
+        store.data.excludedApps = set.sorted()
+        if excluded {
+            for key in store.data.setups.keys {
+                store.data.setups[key]?.windows.removeAll { $0.bundleID == bundleID }
+                store.data.setups[key]?.spots.removeAll { $0.bundleID == bundleID }
+            }
+        }
+        store.saveNow()
+        onChange?()
+    }
+
+    var setups: [Setup] { store.data.setups.values.sorted { $0.lastSeen > $1.lastSeen } }
+    var excludedApps: Set<String> { Set(store.data.excludedApps) }
+}
