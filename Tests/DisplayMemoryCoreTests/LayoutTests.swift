@@ -195,4 +195,14 @@ final class LayoutTests: XCTestCase {
         // Across two displays still fills one.
         XCTAssertEqual(Layout.onScreen(Rect(x: -900, y: 100, w: 1000, h: 600), displays: all), dell.frame)
     }
+
+    func testHomeDisplayAndFilling() {
+        let dellBars = DisplayFrame(uuid: "DELL", frame: dell.frame, usable: Rect(x: -2560, y: 0, w: 2560, h: 1440))
+        // Wholly on the Dell after a drag from the laptop.
+        let r = Rect(x: -2300, y: 200, w: 1710, h: 1012)
+        XCTAssertEqual(Layout.homeDisplay(for: r, in: [laptop, dellBars])?.uuid, "DELL")
+        XCTAssertEqual(Layout.filling(dellBars), Rect(x: -2560, y: 0, w: 2560, h: 1440))
+        XCTAssertEqual(Layout.filling(laptop), laptop.frame)
+        XCTAssertNil(Layout.homeDisplay(for: Rect(x: 9000, y: 0, w: 10, h: 10), in: [laptop, dell]))
+    }
 }

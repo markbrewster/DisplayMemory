@@ -14,6 +14,7 @@ macOS scatters windows every time the set of connected displays changes. Display
 - **New windows take their app's last spot.** A window that did not exist last time goes where that app last had a window on this setup.
 - **Windows with no history stay on their display.** A window opened while on another setup, whose app has no last spot here, stays on the physical display it was on instead of wherever macOS drops it.
 - **Never across two displays.** A window left straddling two displays, after a restore or after you drop it there, is made to fill the display holding most of its width (like a maximised window, not full screen) within a few seconds.
+- **Maximises on the display you move it to.** Drag a window to another display and it fills that display (like a maximised window, not full screen) as you let go.
 - **Never off the edge.** A window hanging off the outer edge of a display is slid back on, and shrunk only if it is bigger than the display.
 - **Chrome profiles.** Google Chrome, Chromium and Brave windows are remembered per browser profile.
 - **Undo.** "Undo Last Restore" puts windows back where they were before the restore moved them.

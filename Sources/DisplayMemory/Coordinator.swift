@@ -36,6 +36,9 @@ final class Coordinator {
     /// Windows currently across two displays: the frame last seen, how many
     /// scans it has sat still, and how often it has been asked to move.
     private var mouseMonitor: Any?
+    /// The display each window was last settled on, and when it was first
+    /// seen, so a window you move to another display can be made to fill it.
+    private var home: [UInt32: (uuid: String, since: Date)] = [:]
     private var lastMouseCheck = Date.distantPast
     private var straddling: [UInt32: (frame: Rect, still: Int, tries: Int)] = [:]
 
@@ -185,8 +188,10 @@ final class Coordinator {
                   NSEvent.pressedMouseButtons == 0 else { return }
             let frames = DisplayManager.displays().map(\.frame)
             // Cheap check first: most clicks leave nothing out of place.
-            guard self.scanner.serverWindows().values.contains(where: {
-                Layout.onScreen($0.frame, displays: frames) != $0.frame
+            guard self.scanner.serverWindows().contains(where: { id, window in
+                if Layout.onScreen(window.frame, displays: frames) != window.frame { return true }
+                guard let known = self.home[id] else { return false }
+                return Layout.homeDisplay(for: window.frame, in: frames)?.uuid != known.uuid
             }) else { return }
             self.tidyStraddlers(self.scanner.visibleWindows(excluding: Set(self.store.data.excludedApps)),
                                 frames: frames, immediate: true)
@@ -194,14 +199,32 @@ final class Coordinator {
     }
 
     private func tidyStraddlers(_ visible: [AXWindow], frames: [DisplayFrame], immediate: Bool = false) {
+        let mouseUp = NSEvent.pressedMouseButtons == 0
+        let now = Date()
         var next: [UInt32: (frame: Rect, still: Int, tries: Int)] = [:]
         for window in visible {
+            // Moved to a different display since it last settled: fill that display.
+            if mouseUp, let display = Layout.homeDisplay(for: window.frame, in: frames) {
+                let known = home[window.id]
+                home[window.id] = (display.uuid, known?.since ?? now)
+                // Not for a window that has only just appeared; apps often
+                // open a window in one place and then put it where it belongs.
+                if let known, known.uuid != display.uuid, now.timeIntervalSince(known.since) > 3 {
+                    let target = Layout.filling(display)
+                    if !window.frame.isClose(to: target) {
+                        scanner.setFrame(window.element, to: target)
+                        confirm(window, at: target)
+                        Log.write("moved to another display, filled it: \(window.bundleID) #\(window.id) \(describe(window.frame)) -> \(describe(target))")
+                    }
+                    continue
+                }
+            }
             let target = Layout.onScreen(window.frame, displays: frames)
             guard target != window.frame else { continue }
             var entry = straddling[window.id] ?? (frame: window.frame, still: 0, tries: 0)
             entry.still = entry.frame == window.frame ? entry.still + 1 : 1
             entry.frame = window.frame
-            if immediate || entry.still >= 2, entry.tries < 2, NSEvent.pressedMouseButtons == 0 {
+            if immediate || entry.still >= 2, entry.tries < 2, mouseUp {
                 scanner.setFrame(window.element, to: target)
                 confirm(window, at: target)
                 entry.tries += 1
@@ -211,6 +234,7 @@ final class Coordinator {
             next[window.id] = entry
         }
         straddling = next
+        if home.count > 1000 { home = [:] }
     }
 
     /// Stops recording. If the layout changed moments ago, that change may be
@@ -343,6 +367,7 @@ final class Coordinator {
         undoFrames = [:]
         lastTargets = [:]
         epochStart = .distantPast
+        home = [:]
     }
 
     private func startEpoch() {
@@ -411,6 +436,7 @@ final class Coordinator {
             }
             if undoFrames[window.id] == nil { undoFrames[window.id] = window.frame }
             scanner.setFrame(window.element, to: target)
+            home[window.id] = nil
             lastTargets[window.id] = target
             attempts[window.id] = tries + 1
             moved += 1
@@ -433,6 +459,7 @@ final class Coordinator {
     private func finishRestore() {
         // Whatever is visible has had its chances; only other desktops stay pending.
         closeVisible()
+        home = [:]
         phase = .tracking
         let pending = pendingCount
         event("Restored '\(currentSetup?.title ?? "?")': \(undoFrames.count) moved"
@@ -498,6 +525,7 @@ final class Coordinator {
         undoFrames = [:]
         epochIDs = []
         handled = []
+        home = [:]
         event("Undid last restore (\(count) window(s))")
     }
 

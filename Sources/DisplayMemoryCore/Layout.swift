@@ -132,19 +132,24 @@ public enum Layout {
         return out
     }
 
+    /// The display a window belongs to: the one holding most of its width.
+    /// Area only settles a tie (e.g. displays stacked vertically).
+    public static func homeDisplay(for r: Rect, in displays: [DisplayFrame]) -> DisplayFrame? {
+        displays.filter { $0.frame.intersectionArea(r) > 0 }.max(by: {
+            let (a, b) = (widthOn($0, r), widthOn($1, r))
+            return a != b ? a < b : $0.frame.intersectionArea(r) < $1.frame.intersectionArea(r)
+        })
+    }
+
+    /// The frame of a window maximised (not full screen) on a display: below
+    /// the menu bar and clear of the Dock.
+    public static func filling(_ d: DisplayFrame) -> Rect { d.usable ?? d.frame }
+
     /// A window across two displays is made to fill the display holding most
-    /// of its width (its usable area, below the menu bar and clear of the
-    /// Dock), like a maximised window. Windows on a single display are
-    /// returned unchanged.
+    /// of its width. Windows on a single display are returned unchanged.
     public static func ontoOneDisplay(_ r: Rect, displays: [DisplayFrame]) -> Rect {
-        guard straddles(r, displays: displays),
-              let d = displays.filter({ $0.frame.intersectionArea(r) > 0 }).max(by: {
-                  // Area only settles a tie (e.g. displays stacked vertically).
-                  let (a, b) = (widthOn($0, r), widthOn($1, r))
-                  return a != b ? a < b : $0.frame.intersectionArea(r) < $1.frame.intersectionArea(r)
-              })
-        else { return r }
-        return d.usable ?? d.frame
+        guard straddles(r, displays: displays), let d = homeDisplay(for: r, in: displays) else { return r }
+        return filling(d)
     }
 
     // MARK: App spots
