@@ -94,12 +94,21 @@ public enum Layout {
         displays.filter { $0.frame.intersectionArea(r) > 0 }.count > 1
     }
 
+    private static func widthOn(_ d: DisplayFrame, _ r: Rect) -> Double {
+        max(0, min(r.x + r.w, d.frame.x + d.frame.w) - max(r.x, d.frame.x))
+    }
+
     /// Moves (and if need be shrinks) a window so it sits wholly on one
     /// display: the one already showing most of it. Windows that are on a
     /// single display are returned unchanged.
     public static func ontoOneDisplay(_ r: Rect, displays: [DisplayFrame]) -> Rect {
         guard straddles(r, displays: displays),
-              let d = displays.max(by: { $0.frame.intersectionArea(r) < $1.frame.intersectionArea(r) })
+              let d = displays.filter({ $0.frame.intersectionArea(r) > 0 }).max(by: {
+                  // The display holding most of the window's width wins;
+                  // area only settles a tie (e.g. displays stacked vertically).
+                  let (a, b) = (widthOn($0, r), widthOn($1, r))
+                  return a != b ? a < b : $0.frame.intersectionArea(r) < $1.frame.intersectionArea(r)
+              })
         else { return r }
         var out = r
         out.w = min(r.w, d.frame.w)

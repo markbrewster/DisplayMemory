@@ -169,4 +169,16 @@ final class LayoutTests: XCTestCase {
         let fine = Rect(x: 100, y: 100, w: 800, h: 600)
         XCTAssertEqual(Layout.ontoOneDisplay(fine, displays: [laptop, dell]), fine)
     }
+
+    func testStraddlerGoesToDisplayHoldingMostOfItsWidth() {
+        // 1200 wide: 700 on the laptop, 500 on the Dell. Hanging below the
+        // laptop's bottom edge, so the Dell shows more area, but width decides.
+        let r = Rect(x: -500, y: 900, w: 1200, h: 500)
+        XCTAssertEqual(Layout.ontoOneDisplay(r, displays: [laptop, dell]),
+                       Rect(x: 0, y: 607, w: 1200, h: 500))
+        // Too big for the laptop: shrunk to fit it.
+        let big = Rect(x: -400, y: 0, w: 2400, h: 1400)
+        XCTAssertEqual(Layout.ontoOneDisplay(big, displays: [laptop, dell]),
+                       Rect(x: 0, y: 0, w: 1710, h: 1107))
+    }
 }
