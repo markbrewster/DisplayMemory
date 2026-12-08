@@ -32,7 +32,7 @@ final class Coordinator {
     // Tracking
     private var captureTimer: Timer?
     private var previousSetup: Setup?
-    private var lastCapture = Date.distantPast
+    private var lastChange = Date.distantPast
 
     // Current restore
     private var restoreSource: Setup?
@@ -42,18 +42,32 @@ final class Coordinator {
     private var assignedSpots: [UInt32: AppSpot] = [:]
     private var usedSpots = Set<Int>()
     private var undoFrames: [UInt32: Rect] = [:]
+    private var lastTargets: [UInt32: Rect] = [:]
+    private var epochStart = Date.distantPast
     private var scheduled: [DispatchWorkItem] = []
 
     private static let settleDelay: TimeInterval = 2.0
     private static let passDelays: [TimeInterval] = [0, 1.0, 2.5, 5.0]
     private static let maxAttempts = 4
+    private static let newWindowGrace: TimeInterval = 15 * 60
 
     init(store: Store) {
         self.store = store
     }
 
     var paused: Bool { store.data.paused }
-    var pendingCount: Int { epochIDs.subtracting(handled).count }
+    /// Remembered windows that exist but have not been put back yet, because
+    /// they are on a desktop that has not been shown since the restore.
+    var pendingCount: Int {
+        guard let setup = store.data.setups[currentKey] else { return 0 }
+        return setup.windows.filter { epochIDs.contains($0.windowID) && !handled.contains($0.windowID) }.count
+    }
+
+    /// New windows are only given their app's last spot for a while after a
+    /// restore; after that an unplaced window is assumed to be where you want it.
+    private var acceptingNewWindows: Bool {
+        Date().timeIntervalSince(epochStart) < Coordinator.newWindowGrace
+    }
     var trackedCount: Int { store.data.setups[currentKey]?.windows.count ?? 0 }
     var currentSetup: Setup? { store.data.setups[currentKey] }
     var canUndo: Bool { !undoFrames.isEmpty }
@@ -124,20 +138,21 @@ final class Coordinator {
         if setup != before {
             setup.lastSeen = Date()
             previousSetup = before
+            lastChange = Date()
             store.data.setups[currentKey] = setup
             store.saveSoon()
         }
-        lastCapture = Date()
     }
 
-    /// Stops recording. If the last recording was moments ago it may already
-    /// include windows macOS had started to move, so it is rolled back.
+    /// Stops recording. If the layout changed moments ago, that change may be
+    /// macOS already moving windows for the display change, so it is undone.
     private func freeze() {
-        if Date().timeIntervalSince(lastCapture) < 1.0, let previous = previousSetup, previous.key == currentKey {
+        if Date().timeIntervalSince(lastChange) < 1.5, let previous = previousSetup, previous.key == currentKey {
             store.data.setups[currentKey] = previous
-            Log.write("rolled back a capture taken within 1s of the display change")
+            Log.write("undid a layout change recorded within 1.5s of the display change")
         }
         previousSetup = nil
+        lastChange = .distantPast
         store.saveNow()
     }
 
@@ -256,6 +271,8 @@ final class Coordinator {
         assignedSpots = [:]
         usedSpots = []
         undoFrames = [:]
+        lastTargets = [:]
+        epochStart = .distantPast
     }
 
     private func startEpoch() {
@@ -263,6 +280,7 @@ final class Coordinator {
         let server = scanner.serverWindows()
         resetEpoch()
         epochIDs = Set(server.keys)
+        epochStart = Date()
         let before = setup.windows.count
         Layout.retireDead(setup: &setup, server: server, now: Date())
         store.data.setups[currentKey] = setup
@@ -280,8 +298,9 @@ final class Coordinator {
 
     /// Moves every window that is visible, known to this restore and not yet
     /// in place. Safe to call repeatedly; each call also verifies the last one.
-    private func runPass() {
-        guard WindowScanner.isTrusted, let setup = store.data.setups[currentKey] else { return }
+    @discardableResult
+    private func runPass() -> Int {
+        guard WindowScanner.isTrusted, let setup = store.data.setups[currentKey] else { return 0 }
         let frames = DisplayManager.displays().map(\.frame)
         let savedByID = Dictionary(setup.windows.map { ($0.windowID, $0) }, uniquingKeysWith: { a, _ in a })
         let visible = scanner.visibleWindows(excluding: Set(store.data.excludedApps))
@@ -295,7 +314,7 @@ final class Coordinator {
                                        displayW: saved.displayW, displayH: saved.displayH, displays: frames)
             } else {
                 // Not seen on this setup before: use the app's last spot here.
-                if assignedSpots[window.id] == nil {
+                if assignedSpots[window.id] == nil, acceptingNewWindows {
                     assignedSpots[window.id] = Layout.takeSpot(bundleID: window.bundleID, profile: window.profile,
                                                                spots: setup.spots, used: &usedSpots)
                 }
@@ -315,37 +334,51 @@ final class Coordinator {
             }
             if undoFrames[window.id] == nil { undoFrames[window.id] = window.frame }
             scanner.setFrame(window.element, to: target)
+            lastTargets[window.id] = target
             attempts[window.id] = tries + 1
             moved += 1
         }
-        if moved > 0 { Log.write("  pass moved \(moved) window(s), \(pendingCount) not yet in place or on another desktop") }
+        if moved > 0 { Log.write("  pass moved \(moved) window(s)") }
+        return moved
+    }
+
+    /// Marks everything now visible as dealt with, noting any window that
+    /// would not go where it was asked.
+    private func closeVisible() {
+        for window in scanner.visibleWindows(excluding: Set(store.data.excludedApps)) {
+            if !handled.contains(window.id), let target = lastTargets[window.id], !window.frame.isClose(to: target) {
+                Log.write("  not in place: \(window.bundleID) #\(window.id) wanted \(describe(target)) has \(describe(window.frame))")
+            }
+            handled.insert(window.id)
+        }
     }
 
     private func finishRestore() {
         // Whatever is visible has had its chances; only other desktops stay pending.
-        let visibleIDs = Set(scanner.visibleWindows(excluding: Set(store.data.excludedApps)).map(\.id))
-        handled.formUnion(visibleIDs)
+        closeVisible()
         phase = .tracking
-        lastCapture = .distantPast
         let pending = pendingCount
         event("Restored '\(currentSetup?.title ?? "?")': \(undoFrames.count) moved"
               + (pending > 0 ? ", \(pending) waiting on another desktop" : ""))
     }
 
     @objc private func spaceChanged() {
-        guard phase == .tracking, !paused, pendingCount > 0 else { return }
+        guard phase == .tracking, !paused else { return }
+        let unplaced = !epochIDs.subtracting(handled).isEmpty
+        guard pendingCount > 0 || (acceptingNewWindows && unplaced) else { return }
         // Let the desktop switch animation finish, then place what just appeared.
+        var moved = 0
         for delay in [0.4, 1.2] {
             schedule(after: delay) { [weak self] in
                 guard let self, self.phase == .tracking else { return }
-                self.runPass()
+                moved += self.runPass()
             }
         }
         schedule(after: 2.4) { [weak self] in
             guard let self, self.phase == .tracking else { return }
-            self.runPass()
-            let visibleIDs = Set(self.scanner.visibleWindows(excluding: Set(self.store.data.excludedApps)).map(\.id))
-            self.handled.formUnion(visibleIDs)
+            moved += self.runPass()
+            self.closeVisible()
+            guard moved > 0 else { return }
             self.event("Restored windows on this desktop"
                        + (self.pendingCount > 0 ? ", \(self.pendingCount) still waiting elsewhere" : ""))
         }
@@ -371,7 +404,6 @@ final class Coordinator {
     func setPaused(_ value: Bool) {
         store.data.paused = value
         store.saveNow()
-        if !value { lastCapture = .distantPast }
         event(value ? "Paused" : "Resumed")
     }
 

@@ -28,7 +28,7 @@ final class WindowScanner {
         _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
     }
 
-    /// Every normal window the window server knows about, on any desktop.
+    /// Every window of a regular app that the window server knows about, on any desktop.
     func serverWindows() -> [UInt32: ServerWindow] {
         guard let list = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] else { return [:] }
@@ -40,8 +40,11 @@ final class WindowScanner {
                   let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   let boundsDict = entry[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict) else { continue }
+            guard bounds.width >= 50, bounds.height >= 50 else { continue }
             if bundleByPID[pid] == nil {
-                bundleByPID[pid] = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+                // Only apps with a Dock presence have windows worth remembering.
+                let app = NSRunningApplication(processIdentifier: pid)
+                bundleByPID[pid] = app?.activationPolicy == .regular ? app?.bundleIdentifier : nil
             }
             guard let bundle = bundleByPID[pid] ?? nil else { continue }
             out[id] = ServerWindow(bundleID: bundle, frame: Rect(bounds))
