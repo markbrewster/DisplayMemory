@@ -70,6 +70,25 @@ public enum Layout {
                     w: (rel.w * sx).rounded(), h: (rel.h * sy).rounded())
     }
 
+    /// Where a window that this setup has never seen should go, based on where
+    /// it sat on the setup the Mac just came from: the same physical display,
+    /// in the same relative place, kept fully on that display. Nil if the
+    /// window was not known there or its display is no longer connected.
+    public static func carriedTarget(windowID: UInt32, bundleID: String, from origin: Setup?,
+                                     displays: [DisplayFrame]) -> Rect? {
+        guard let origin,
+              let saved = origin.windows.first(where: { $0.windowID == windowID && $0.bundleID == bundleID }),
+              let d = displays.first(where: { $0.uuid == saved.displayUUID }),
+              var r = target(rel: saved.rel, displayUUID: saved.displayUUID,
+                             displayW: saved.displayW, displayH: saved.displayH, displays: displays)
+        else { return nil }
+        r.w = min(r.w, d.frame.w)
+        r.h = min(r.h, d.frame.h)
+        r.x = min(max(r.x, d.frame.x), d.frame.x + d.frame.w - r.w)
+        r.y = min(max(r.y, d.frame.y), d.frame.y + d.frame.h - r.h)
+        return r
+    }
+
     // MARK: App spots
 
     /// Remembers a closed window's place so a later window of the same app

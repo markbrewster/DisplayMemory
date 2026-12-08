@@ -12,6 +12,7 @@ macOS scatters windows every time the set of connected displays changes. Display
 - **Recognises windows by window number, not by title.** Browser windows whose titles change with the active tab still go back to the right place and size.
 - **Other desktops (Spaces).** macOS only lets an app move windows on the desktop that is showing. Windows on other desktops are restored the moment you switch to them.
 - **New windows take their app's last spot.** A window that did not exist last time goes where that app last had a window on this setup.
+- **Windows with no history stay on their display.** A window opened while on another setup, whose app has no last spot here, stays on the physical display it was on instead of wherever macOS drops it.
 - **Chrome profiles.** Google Chrome, Chromium and Brave windows are remembered per browser profile.
 - **Undo.** "Undo Last Restore" puts windows back where they were before the restore moved them.
 

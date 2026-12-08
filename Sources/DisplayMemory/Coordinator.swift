@@ -36,6 +36,8 @@ final class Coordinator {
 
     // Current restore
     private var restoreSource: Setup?
+    /// The setup the Mac was on before this restore, for windows opened there.
+    private var originSetup: Setup?
     private var epochIDs = Set<UInt32>()
     private var handled = Set<UInt32>()
     private var attempts: [UInt32: Int] = [:]
@@ -250,6 +252,7 @@ final class Coordinator {
             return
         }
         restoreSource = setup
+        originSetup = keyBeforeChange != key ? store.data.setups[keyBeforeChange] : nil
         var delay: TimeInterval = 0
         if applyDisplayConfig {
             // Our own change produces display events; ignore them while it lands.
@@ -318,10 +321,14 @@ final class Coordinator {
                     assignedSpots[window.id] = Layout.takeSpot(bundleID: window.bundleID, profile: window.profile,
                                                                spots: setup.spots, used: &usedSpots)
                 }
-                target = assignedSpots[window.id].flatMap {
+                let spotTarget = assignedSpots[window.id].flatMap {
                     Layout.target(rel: $0.rel, displayUUID: $0.displayUUID,
                                   displayW: $0.displayW, displayH: $0.displayH, displays: frames)
                 }
+                // No spot either: keep it on the display it was on before the
+                // change, rather than wherever macOS dropped it.
+                target = spotTarget ?? Layout.carriedTarget(windowID: window.id, bundleID: window.bundleID,
+                                                            from: originSetup, displays: frames)
             }
             guard let target else { handled.insert(window.id); continue }
             if window.frame.isClose(to: target) { handled.insert(window.id); continue }

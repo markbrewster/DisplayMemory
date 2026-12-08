@@ -134,4 +134,23 @@ final class LayoutTests: XCTestCase {
         XCTAssertTrue(setup.windows.isEmpty)
         XCTAssertEqual(setup.spots.count, 1)
     }
+
+    func testCarriedWindowStaysOnItsDisplay() {
+        // Opened full-width on the laptop alone (1920 wide), then docked (1710 wide).
+        let alone = DisplayFrame(uuid: "LAPTOP", frame: Rect(x: 0, y: 0, w: 1920, h: 1243))
+        let w = Layout.saved(windowID: 7, bundleID: "com.google.Chrome", profile: "Work",
+                             frame: Rect(x: 0, y: 38, w: 1920, h: 1144), displays: [alone])!
+        let origin = Setup(key: "LAPTOP", displays: [], windows: [w], configs: [], lastSeen: now)
+        let t = Layout.carriedTarget(windowID: 7, bundleID: "com.google.Chrome", from: origin,
+                                     displays: [laptop, dell])!
+        XCTAssertEqual(Layout.display(for: t, in: [laptop, dell])?.uuid, "LAPTOP")
+        XCTAssertGreaterThanOrEqual(t.x, 0)
+        XCTAssertLessThanOrEqual(t.x + t.w, 1710)
+        XCTAssertLessThanOrEqual(t.y + t.h, 1107)
+        // Unknown window, wrong app, or a display that has gone: no opinion.
+        XCTAssertNil(Layout.carriedTarget(windowID: 8, bundleID: "com.google.Chrome", from: origin, displays: [laptop, dell]))
+        XCTAssertNil(Layout.carriedTarget(windowID: 7, bundleID: "com.apple.finder", from: origin, displays: [laptop, dell]))
+        XCTAssertNil(Layout.carriedTarget(windowID: 7, bundleID: "com.google.Chrome", from: origin, displays: [dell]))
+        XCTAssertNil(Layout.carriedTarget(windowID: 7, bundleID: "com.google.Chrome", from: nil, displays: [laptop]))
+    }
 }
