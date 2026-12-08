@@ -33,6 +33,9 @@ final class Coordinator {
     private var captureTimer: Timer?
     private var previousSetup: Setup?
     private var lastChange = Date.distantPast
+    /// Windows currently across two displays: the frame last seen, how many
+    /// scans it has sat still, and how often it has been asked to move.
+    private var straddling: [UInt32: (frame: Rect, still: Int, tries: Int)] = [:]
 
     // Current restore
     private var restoreSource: Setup?
@@ -133,6 +136,7 @@ final class Coordinator {
         guard var setup = store.data.setups[currentKey] else { ensureSetup(displays); return }
         let before = setup
         let visible = scanner.visibleWindows(excluding: Set(store.data.excludedApps))
+        tidyStraddlers(visible, frames: displays.map(\.frame))
         Layout.merge(setup: &setup, visible: visible.map(\.live), server: scanner.serverWindows(),
                      frozen: epochIDs.subtracting(handled), displays: displays.map(\.frame), now: Date())
         setup.displays = displays.map(\.info)
@@ -144,6 +148,28 @@ final class Coordinator {
             store.data.setups[currentKey] = setup
             store.saveSoon()
         }
+    }
+
+    /// Pulls a window that sits across two displays onto the one showing most
+    /// of it. Waits until the window has been still for two scans with no
+    /// mouse button down, so it never fights a drag in progress, and gives up
+    /// after two tries on a window that will not move.
+    private func tidyStraddlers(_ visible: [AXWindow], frames: [DisplayFrame]) {
+        var next: [UInt32: (frame: Rect, still: Int, tries: Int)] = [:]
+        for window in visible where Layout.straddles(window.frame, displays: frames) {
+            var entry = straddling[window.id] ?? (frame: window.frame, still: 0, tries: 0)
+            entry.still = entry.frame == window.frame ? entry.still + 1 : 1
+            entry.frame = window.frame
+            if entry.still >= 2, entry.tries < 2, NSEvent.pressedMouseButtons == 0 {
+                let target = Layout.ontoOneDisplay(window.frame, displays: frames)
+                scanner.setFrame(window.element, to: target)
+                entry.tries += 1
+                entry.still = 0
+                Log.write("moved \(window.bundleID) #\(window.id) onto one display: \(describe(window.frame)) -> \(describe(target))")
+            }
+            next[window.id] = entry
+        }
+        straddling = next
     }
 
     /// Stops recording. If the layout changed moments ago, that change may be

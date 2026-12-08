@@ -13,7 +13,7 @@ macOS scatters windows every time the set of connected displays changes. Display
 - **Other desktops (Spaces).** macOS only lets an app move windows on the desktop that is showing. Windows on other desktops are restored the moment you switch to them.
 - **New windows take their app's last spot.** A window that did not exist last time goes where that app last had a window on this setup.
 - **Windows with no history stay on their display.** A window opened while on another setup, whose app has no last spot here, stays on the physical display it was on instead of wherever macOS drops it.
-- **Never across two displays.** After a restore no window is left straddling two displays; it is moved, and shrunk if needed, onto the one showing most of it.
+- **Never across two displays.** A window left straddling two displays, after a restore or after you drop it there, is moved (and shrunk if needed) onto the one showing most of it within a few seconds.
 - **Chrome profiles.** Google Chrome, Chromium and Brave windows are remembered per browser profile.
 - **Undo.** "Undo Last Restore" puts windows back where they were before the restore moved them.
 
